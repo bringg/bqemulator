@@ -225,6 +225,10 @@ async def query(
     # shape places it under ``configuration.query``).
     _validate_session_id(body)
     session_id = _maybe_mint_session(body)
+    # Qualify unqualified table refs with ``defaultDataset``, as
+    # ``jobs.insert`` does in ``_handle_query_job``. ``QueryRequest``
+    # carries ``defaultDataset`` at the top level of the body.
+    bq_sql = _apply_default_dataset(bq_sql, body, request_project_id=project_id)
 
     # When ``useLegacySql=true`` is set, run the narrow legacy-to-
     # standard rewriter that handles the type-cast function subset
