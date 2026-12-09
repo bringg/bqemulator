@@ -119,6 +119,210 @@ class TestSyncQueryEndpoint:
         assert "totalBytesProcessed" in body
 
 
+class TestSyncQueryDefaultDataset:
+    """``jobs.query`` qualifies unqualified table refs with ``defaultDataset``.
+
+    ``QueryRequest`` carries ``defaultDataset`` at the top level; the
+    Node.js client's ``createQueryStream`` fast path sends it there.
+    """
+
+    def _seed(self, c: TestClient) -> None:
+        c.post("/bigquery/v2/projects/p/datasets", json={"datasetReference": {"datasetId": "d"}})
+        r = c.post(
+            "/bigquery/v2/projects/p/queries",
+            json={"query": "CREATE TABLE `p.d.t` AS SELECT 7 AS x"},
+        )
+        assert r.status_code == 200
+        assert not r.json().get("errors")
+
+    @pytest.mark.parametrize(
+        "default_dataset",
+        [{"projectId": "p", "datasetId": "d"}, {"datasetId": "d"}],
+    )
+    def test_unqualified_table_resolves(
+        self,
+        app: FastAPI,
+        default_dataset: dict[str, str],
+    ) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        r = c.post(
+            "/bigquery/v2/projects/p/queries",
+            json={"query": "SELECT x FROM t", "defaultDataset": default_dataset},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert not body.get("errors")
+        assert body["rows"][0]["f"][0]["v"] == "7"
+
+    def test_dry_run_uses_default_dataset(self, app: FastAPI) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        r = c.post(
+            "/bigquery/v2/projects/p/queries",
+            json={"query": "SELECT x FROM t", "dryRun": True, "defaultDataset": {"datasetId": "d"}},
+        )
+        assert r.status_code == 200
+        assert r.json()["schema"]["fields"][0]["name"] == "x"
+
+    def test_without_default_dataset_unqualified_table_fails(self, app: FastAPI) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        r = c.post("/bigquery/v2/projects/p/queries", json={"query": "SELECT x FROM t"})
+        assert r.status_code == 200
+        assert r.json()["errors"]
+
+    def _post(self, c: TestClient, body: dict[str, Any]) -> dict[str, Any]:
+        r = c.post("/bigquery/v2/projects/p/queries", json=body)
+        assert r.status_code == 200
+        result: dict[str, Any] = r.json()
+        return result
+
+    def test_qualified_table_keeps_its_dataset(self, app: FastAPI) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        c.post("/bigquery/v2/projects/p/datasets", json={"datasetReference": {"datasetId": "d2"}})
+        assert not self._post(c, {"query": "CREATE TABLE `p.d2.t` AS SELECT 99 AS x"}).get("errors")
+        body = self._post(c, {"query": "SELECT x FROM d2.t", "defaultDataset": {"datasetId": "d"}})
+        assert not body.get("errors")
+        assert body["rows"][0]["f"][0]["v"] == "99"
+
+    @pytest.mark.parametrize("default_dataset", [{}, {"projectId": "p"}])
+    def test_incomplete_default_dataset_leaves_query_unqualified(
+        self,
+        app: FastAPI,
+        default_dataset: dict[str, str],
+    ) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        body = self._post(c, {"query": "SELECT x FROM t", "defaultDataset": default_dataset})
+        assert body["errors"]
+
+    def test_cte_name_is_not_qualified(self, app: FastAPI) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        body = self._post(
+            c,
+            {
+                "query": "WITH t AS (SELECT 1 AS x) SELECT x FROM t",
+                "defaultDataset": {"datasetId": "d"},
+            },
+        )
+        assert not body.get("errors")
+        assert body["rows"][0]["f"][0]["v"] == "1"
+
+    def test_join_with_named_parameters(self, app: FastAPI) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        seed_sql = (
+            "CREATE TABLE `p.d.audit` AS "
+            "SELECT 1 AS user_id, 5 AS merchant_id, 'merchant' AS model UNION ALL "
+            "SELECT 2, 5, 'workflow' UNION ALL SELECT 3, 6, 'merchant' UNION ALL "
+            "SELECT NULL, 5, 'rules'"
+        )
+        assert not self._post(c, {"query": seed_sql}).get("errors")
+        users_sql = (
+            "CREATE TABLE `p.d.users` AS "
+            "SELECT 1 AS user_id, 'Alice' AS name UNION ALL SELECT 2, 'Bob'"
+        )
+        assert not self._post(c, {"query": users_sql}).get("errors")
+        body = self._post(
+            c,
+            {
+                "query": (
+                    "SELECT a.model, u.name FROM audit AS a "
+                    "LEFT JOIN users AS u ON u.user_id = a.user_id "
+                    "WHERE a.merchant_id = @merchant_id AND a.model IN UNNEST(@models) "
+                    "ORDER BY a.model LIMIT @limit OFFSET @offset"
+                ),
+                "defaultDataset": {"projectId": "p", "datasetId": "d"},
+                "parameterMode": "NAMED",
+                "queryParameters": [
+                    {
+                        "name": "merchant_id",
+                        "parameterType": {"type": "INT64"},
+                        "parameterValue": {"value": "5"},
+                    },
+                    {
+                        "name": "models",
+                        "parameterType": {"type": "ARRAY", "arrayType": {"type": "STRING"}},
+                        "parameterValue": {
+                            "arrayValues": [
+                                {"value": "merchant"},
+                                {"value": "rules"},
+                                {"value": "workflow"},
+                            ],
+                        },
+                    },
+                    {
+                        "name": "limit",
+                        "parameterType": {"type": "INT64"},
+                        "parameterValue": {"value": "2"},
+                    },
+                    {
+                        "name": "offset",
+                        "parameterType": {"type": "INT64"},
+                        "parameterValue": {"value": "1"},
+                    },
+                ],
+            },
+        )
+        assert not body.get("errors")
+        assert [[cell["v"] for cell in row["f"]] for row in body["rows"]] == [
+            ["rules", None],
+            ["workflow", "Bob"],
+        ]
+
+    def test_positional_parameter(self, app: FastAPI) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        body = self._post(
+            c,
+            {
+                "query": "SELECT x FROM t WHERE x = ?",
+                "defaultDataset": {"datasetId": "d"},
+                "parameterMode": "POSITIONAL",
+                "queryParameters": [
+                    {"parameterType": {"type": "INT64"}, "parameterValue": {"value": "7"}}
+                ],
+            },
+        )
+        assert not body.get("errors")
+        assert body["rows"][0]["f"][0]["v"] == "7"
+
+    def test_script_statement_resolves(self, app: FastAPI) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        body = self._post(
+            c,
+            {
+                "query": "DECLARE n INT64 DEFAULT 7;\nSELECT x FROM t WHERE x = n",
+                "defaultDataset": {"datasetId": "d"},
+            },
+        )
+        assert not body.get("errors")
+        assert body["rows"][0]["f"][0]["v"] == "7"
+
+    def test_create_table_lands_in_default_dataset(self, app: FastAPI) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        body = self._post(
+            c, {"query": "CREATE TABLE t2 AS SELECT 3 AS y", "defaultDataset": {"datasetId": "d"}}
+        )
+        assert not body.get("errors")
+        body = self._post(c, {"query": "SELECT y FROM `p.d.t2`"})
+        assert body["rows"][0]["f"][0]["v"] == "3"
+
+    def test_job_configuration_keeps_submitted_query(self, app: FastAPI) -> None:
+        c = TestClient(app)
+        self._seed(c)
+        body = self._post(c, {"query": "SELECT x FROM t", "defaultDataset": {"datasetId": "d"}})
+        job_id = body["jobReference"]["jobId"]
+        config = c.get(f"/bigquery/v2/projects/p/jobs/{job_id}").json()["configuration"]
+        assert config["query"]["query"] == "SELECT x FROM t"
+        assert config["query"]["defaultDataset"] == {"datasetId": "d"}
+
+
 class TestJobsInsertEndpoint:
     """POST /bigquery/v2/projects/{p}/jobs — used by the Python client."""
 
