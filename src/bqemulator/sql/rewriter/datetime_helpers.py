@@ -68,6 +68,17 @@ Currently handled:
   ``TIMESTAMP_SECONDS(n)`` is *not* rewritten because SQLGlot transpiles
   it to DuckDB's ``TO_TIMESTAMP(n)`` which already returns TIMESTAMPTZ.
 
+* ``TIMESTAMP_DIFF(end, start, <unit>)`` for ``MICROSECOND`` /
+  ``MILLISECOND`` / ``SECOND`` / ``MINUTE`` / ``HOUR`` / ``DAY`` —
+  BigQuery returns the number of *whole* units elapsed from *start* to
+  *end*, truncated toward zero. SQLGlot transpiles it to DuckDB's
+  ``DATE_DIFF('<unit>', start, end)``, which counts the unit
+  *boundaries* the two instants straddle (07:59:59 to 08:00:00 is one
+  minute) and is the same call it emits for ``DATETIME_DIFF`` /
+  ``TIME_DIFF`` / ``DATE_DIFF``, which must keep that behaviour. The
+  TIMESTAMP form is rewritten to ``DATE_SUB('<unit>', start, end)``,
+  DuckDB's whole-unit count, before the transpile.
+
 LAST_DAY with the other date-part specifiers (``MONTH`` / ``QUARTER``
 / ``YEAR`` / ``ISOYEAR``) is handled correctly by SQLGlot's default
 transpile and is not touched here.
@@ -110,6 +121,11 @@ DATE_TRUNC_WEEK_START: dict[str, int] = {
 #: weeks start on Monday.
 _IMPLICIT_WEEK_GRANULARITY: dict[str, str] = {"WEEK": "WEEK(SUNDAY)", "ISOWEEK": "WEEK(MONDAY)"}
 
+#: ``TIMESTAMP_DIFF`` units of a fixed length of time.
+_TIMESTAMP_DIFF_UNITS: frozenset[str] = frozenset(
+    {"MICROSECOND", "MILLISECOND", "SECOND", "MINUTE", "HOUR", "DAY"},
+)
+
 
 def rewrite_datetime_helpers(statement: exp.Expr) -> exp.Expr:
     """Rewrite BigQuery date/time calls whose semantics the DuckDB transpile loses.
@@ -119,7 +135,7 @@ def rewrite_datetime_helpers(statement: exp.Expr) -> exp.Expr:
     a statement without ``LAST_DAY(..., WEEK)`` /
     ``DATE_TRUNC(..., <date granularity>)`` / ``DATE_ADD`` /
     ``DATE_SUB`` / ``DATE_FROM_UNIX_DATE`` / ``TIMESTAMP_MICROS`` /
-    ``TIMESTAMP_MILLIS`` comes back unchanged.
+    ``TIMESTAMP_MILLIS`` / ``TIMESTAMP_DIFF`` comes back unchanged.
     """
     for rewrite in _DATETIME_REWRITE_PASSES:
         rewrite(statement)
@@ -320,6 +336,32 @@ def _date_trunc_granularity(unit: exp.Expression | None) -> str | None:
     return granularity if granularity in DATE_TRUNC_WEEK_START else None
 
 
+def _rewrite_timestamp_diff(tree: exp.Expr) -> None:
+    """Turn ``TIMESTAMP_DIFF(end, start, <unit>)`` into ``DATE_SUB('<unit>', start, end)``.
+
+    The calls are processed innermost first so that an operand that
+    itself holds a ``TIMESTAMP_DIFF`` is already rewritten when its
+    parent copies it.
+    """
+    for node in reversed(list(tree.find_all(exp.TimestampDiff))):
+        unit = node.args.get("unit")
+        if unit is None:
+            continue
+        name = _name(unit).upper()
+        if name not in _TIMESTAMP_DIFF_UNITS:
+            continue
+        node.replace(
+            exp.Anonymous(
+                this="DATE_SUB",
+                expressions=[
+                    exp.Literal.string(name.lower()),
+                    node.expression.copy(),
+                    node.this.copy(),
+                ],
+            ),
+        )
+
+
 def _name(node: exp.Expression) -> str:
     """Return *node*'s text content (handles ``Var`` / ``Literal`` / ``Identifier``)."""
     if isinstance(node, exp.Literal):
@@ -335,6 +377,7 @@ _DATETIME_REWRITE_PASSES: tuple[Callable[[exp.Expr], None], ...] = (
     _rewrite_date_trunc,
     _rewrite_date_function_results,
     _rewrite_timestamp_micros_millis,
+    _rewrite_timestamp_diff,
 )
 
 

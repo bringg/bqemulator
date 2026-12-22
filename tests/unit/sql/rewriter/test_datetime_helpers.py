@@ -328,6 +328,118 @@ class TestDateTrunc:
         )
 
 
+#: ``(end, start, unit, whole units)``: BigQuery returned each result for these
+#: literals. DuckDB's ``DATE_DIFF`` counts unit boundaries instead, so it gives
+#: 1 for the first case and 23 for the second.
+_TIMESTAMP_DIFF_CASES = [
+    pytest.param("2024-01-15 08:00:00", "2024-01-15 07:59:59", "MINUTE", 0, id="minute-1s"),
+    pytest.param("2024-01-15 08:19:12", "2024-01-15 07:56:51", "MINUTE", 22, id="minute-22m21s"),
+    pytest.param("2024-01-15 07:56:51", "2024-01-15 08:19:12", "MINUTE", -22, id="minute-reversed"),
+    pytest.param("2024-01-15 08:00:00", "2024-01-15 07:00:01", "HOUR", 0, id="hour-59m59s"),
+    pytest.param("2024-01-15 08:00:00", "2024-01-15 07:00:00", "HOUR", 1, id="hour-exact"),
+    pytest.param("2024-01-16 07:00:00", "2024-01-15 08:00:00", "DAY", 0, id="day-23h"),
+    pytest.param("2024-01-16 08:00:00", "2024-01-15 08:00:00", "DAY", 1, id="day-exact"),
+    pytest.param("2024-01-15 08:00:00", "2024-01-16 09:00:00", "DAY", -1, id="day-25h-reversed"),
+    pytest.param("2024-01-15 08:00:01.500", "2024-01-15 08:00:00", "SECOND", 1, id="second-1.5s"),
+    pytest.param(
+        "2024-01-15 08:00:00",
+        "2024-01-15 08:00:01.500",
+        "SECOND",
+        -1,
+        id="second-1.5s-reversed",
+    ),
+    pytest.param(
+        "2024-01-15 08:00:00.001100",
+        "2024-01-15 08:00:00.000900",
+        "MILLISECOND",
+        0,
+        id="millisecond-200us",
+    ),
+    pytest.param(
+        "2024-01-15 08:00:00.000001",
+        "2024-01-15 08:00:00",
+        "MICROSECOND",
+        1,
+        id="microsecond-1us",
+    ),
+]
+
+
+def _date_sub_calls(tree: exp.Expression) -> list[exp.Anonymous]:
+    """Return the ``DATE_SUB`` calls the rewrite emitted."""
+    return [call for call in tree.find_all(exp.Anonymous) if call.name.upper() == "DATE_SUB"]
+
+
+class TestTimestampDiff:
+    """``TIMESTAMP_DIFF`` counts whole elapsed units, not unit boundaries."""
+
+    @pytest.mark.parametrize(
+        "unit",
+        ["MICROSECOND", "MILLISECOND", "SECOND", "MINUTE", "HOUR", "DAY"],
+    )
+    def test_rewritten_to_date_sub_from_start_to_end(self, unit: str) -> None:
+        tree = _rewrite(f"SELECT TIMESTAMP_DIFF(b, a, {unit}) FROM t")
+        assert tree.find(exp.TimestampDiff) is None
+        (call,) = _date_sub_calls(tree)
+        assert [arg.sql() for arg in call.expressions] == [f"'{unit.lower()}'", "a", "b"]
+
+    def test_nested_calls_both_rewritten(self) -> None:
+        tree = _rewrite(
+            "SELECT TIMESTAMP_DIFF(TIMESTAMP_ADD(b, INTERVAL TIMESTAMP_DIFF(c, a, HOUR) HOUR), "
+            "a, MINUTE) FROM t",
+        )
+        assert tree.find(exp.TimestampDiff) is None
+        assert len(_date_sub_calls(tree)) == 2
+
+    @pytest.mark.parametrize(
+        ("sql", "node_type"),
+        [
+            pytest.param(f"SELECT TIMESTAMP_DIFF(b, a, {unit}) FROM t", exp.TimestampDiff, id=unit)
+            for unit in ("WEEK", "MONTH", "QUARTER", "YEAR")
+        ]
+        + [
+            pytest.param("SELECT TIMESTAMP_DIFF(b, a) FROM t", exp.TimestampDiff, id="no-unit"),
+            pytest.param(
+                "SELECT DATETIME_DIFF(b, a, MINUTE) FROM t", exp.DatetimeDiff, id="datetime"
+            ),
+            pytest.param("SELECT TIME_DIFF(b, a, MINUTE) FROM t", exp.TimeDiff, id="time"),
+            pytest.param("SELECT DATE_DIFF(b, a, DAY) FROM t", exp.DateDiff, id="date"),
+        ],
+    )
+    def test_other_diffs_untouched(self, sql: str, node_type: type[exp.Expression]) -> None:
+        """Calendar units, a missing unit and the sibling ``*_DIFF`` calls are not rewritten."""
+        tree = _rewrite(sql)
+        assert tree.find(node_type) is not None
+        assert _date_sub_calls(tree) == []
+
+    @pytest.mark.parametrize(("end", "start", "unit", "expected"), _TIMESTAMP_DIFF_CASES)
+    def test_returns_whole_elapsed_units(
+        self,
+        t: SQLTranslator,
+        con: duckdb.DuckDBPyConnection,
+        end: str,
+        start: str,
+        unit: str,
+        expected: int,
+    ) -> None:
+        con.execute("SET TimeZone = 'UTC'")
+        sql = f"SELECT TIMESTAMP_DIFF(TIMESTAMP '{end}', TIMESTAMP '{start}', {unit})"
+        assert _execute(t, con, sql) == (expected,)
+
+    def test_column_operands_return_whole_units_as_bigint(
+        self,
+        t: SQLTranslator,
+        con: duckdb.DuckDBPyConnection,
+    ) -> None:
+        con.execute("SET TimeZone = 'UTC'")
+        sql = (
+            "SELECT TIMESTAMP_DIFF(e, s, MINUTE) AS m FROM "
+            "(SELECT TIMESTAMP '2024-01-15 08:19:12' AS e, TIMESTAMP '2024-01-15 07:56:51' AS s)"
+        )
+        assert _execute(t, con, sql) == (22,)
+        assert _column_type(t, con, sql) == "BIGINT"
+
+
 class TestAlreadyCastAsDate:
     """A pre-existing ``CAST(DATE_ADD(...) AS DATE)`` is not double-wrapped."""
 

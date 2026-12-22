@@ -571,7 +571,19 @@ def _introspect_schema(
         else field
         for field in fields
     )
-    return TableSchema(fields=fields)
+    # DuckDB widens ``SUM`` over integers and ``COUNT_IF`` to HUGEINT, which
+    # Arrow exports as ``decimal128(38, 0)`` and so reads back as NUMERIC.
+    # BigQuery types those aggregates INT64, as the query-result path
+    # already does, so recover INTEGER from the DuckDB type name. A
+    # declared NUMERIC is ``DECIMAL(38, 9)`` and keeps its type.
+    return TableSchema(
+        fields=tuple(
+            field.model_copy(update={"type": "INTEGER"})
+            if columns.get(field.name, ("", False))[0] == "HUGEINT"
+            else field
+            for field in fields
+        ),
+    )
 
 
 def _arrow_field_to_table_field(  # type: ignore[no-any-unimported]
