@@ -80,6 +80,14 @@ async def ctx(ephemeral_settings: Settings) -> AsyncIterator[AppContext]:
         await engine.stop()
 
 
+def _create_aggregate_source(ctx: AppContext) -> None:
+    """Create ``p.ds.src`` (three integer rows) for the aggregate-typing tests."""
+    ctx.engine.execute('CREATE TABLE "p__ds"."src" (c BIGINT, f BOOLEAN)')
+    ctx.engine.execute(
+        'INSERT INTO "p__ds"."src" VALUES (2, true), (1, false), (4, true)',
+    )
+
+
 class TestSyncCreatedTable:
     """``sync_created_table`` mirrors DDL-created tables into the catalog."""
 
@@ -131,6 +139,88 @@ class TestSyncCreatedTable:
             ("id", "INTEGER", "NULLABLE"),
             ("doc", "JSON", "REQUIRED"),
             ("extra", "JSON", "NULLABLE"),
+        ]
+
+    async def test_create_table_as_integer_aggregates_register_integer(
+        self,
+        ctx: AppContext,
+    ) -> None:
+        """``SUM`` over integers and ``COUNTIF`` register as ``INTEGER``, not ``NUMERIC``.
+
+        DuckDB widens both to ``HUGEINT``, which Arrow exports as
+        ``decimal128(38, 0)``. BigQuery types them ``INT64``.
+        """
+        _create_aggregate_source(ctx)
+        ctx.engine.execute(
+            'CREATE TABLE "p__ds"."t_agg" AS '
+            'SELECT sum(c) AS s, count_if(f) AS k, count(*) AS n FROM "p__ds"."src"',
+        )
+        sync_created_table(
+            "CREATE TABLE `p.ds.t_agg` AS "
+            "SELECT SUM(c) AS s, COUNTIF(f) AS k, COUNT(*) AS n FROM `p.ds.src`",
+            "p",
+            ctx,
+        )
+        meta = ctx.catalog.get_table("p", "ds", "t_agg")
+        assert meta is not None
+        assert [(f.name, f.type, f.mode) for f in meta.schema_.fields] == [
+            ("s", "INTEGER", "NULLABLE"),
+            ("k", "INTEGER", "NULLABLE"),
+            ("n", "INTEGER", "NULLABLE"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("duckdb_select", "bigquery_select"),
+        [
+            pytest.param(
+                'sum(c) OVER () AS v FROM "p__ds"."src"',
+                "SUM(c) OVER () AS v FROM `p.ds.src`",
+                id="window",
+            ),
+            pytest.param(
+                'ifnull(sum(c), 0) AS v FROM "p__ds"."src"',
+                "IFNULL(SUM(c), 0) AS v FROM `p.ds.src`",
+                id="ifnull",
+            ),
+            pytest.param(
+                'sum(c) AS v FROM "p__ds"."src" UNION ALL SELECT 5 AS v',
+                "SUM(c) AS v FROM `p.ds.src` UNION ALL SELECT 5 AS v",
+                id="union",
+            ),
+        ],
+    )
+    async def test_create_table_as_aggregate_forms_register_integer(
+        self,
+        ctx: AppContext,
+        duckdb_select: str,
+        bigquery_select: str,
+    ) -> None:
+        """A windowed, ``IFNULL``-wrapped or ``UNION``-ed ``SUM`` is still ``INTEGER``."""
+        _create_aggregate_source(ctx)
+        ctx.engine.execute(f'CREATE TABLE "p__ds"."t_form" AS SELECT {duckdb_select}')
+        sync_created_table(f"CREATE TABLE `p.ds.t_form` AS SELECT {bigquery_select}", "p", ctx)
+        meta = ctx.catalog.get_table("p", "ds", "t_form")
+        assert meta is not None
+        assert [(f.name, f.type, f.mode) for f in meta.schema_.fields] == [
+            ("v", "INTEGER", "NULLABLE"),
+        ]
+
+    async def test_declared_decimal_columns_stay_numeric(self, ctx: AppContext) -> None:
+        """A declared ``NUMERIC`` column, even a scale-0 one, is not read as an integer."""
+        ctx.engine.execute(
+            'CREATE TABLE "p__ds"."t_dec" (n DECIMAL(38, 9), w DECIMAL(38, 0), i BIGINT)',
+        )
+        sync_created_table(
+            "CREATE TABLE `p.ds.t_dec` (n NUMERIC, w NUMERIC, i INT64)",
+            "p",
+            ctx,
+        )
+        meta = ctx.catalog.get_table("p", "ds", "t_dec")
+        assert meta is not None
+        assert [(f.name, f.type) for f in meta.schema_.fields] == [
+            ("n", "NUMERIC"),
+            ("w", "NUMERIC"),
+            ("i", "INTEGER"),
         ]
 
     async def test_create_or_replace_updates_existing_entry(
@@ -244,6 +334,21 @@ class TestSyncCreatedView:
     to this helper, SQL-created views never reached that branch and
     DuckDB expanded them internally with no RAP filtering.
     """
+
+    async def test_create_view_over_sum_registers_integer(self, ctx: AppContext) -> None:
+        """A view column built from ``SUM`` over integers registers as ``INTEGER``."""
+        _create_aggregate_source(ctx)
+        ctx.engine.execute(
+            'CREATE VIEW "p__ds"."v_sum" AS SELECT sum(c) AS s FROM "p__ds"."src"',
+        )
+        sync_created_view(
+            "CREATE VIEW `p.ds.v_sum` AS SELECT SUM(c) AS s FROM `p.ds.src`",
+            "p",
+            ctx,
+        )
+        meta = ctx.catalog.get_table("p", "ds", "v_sum")
+        assert meta is not None
+        assert [(f.name, f.type) for f in meta.schema_.fields] == [("s", "INTEGER")]
 
     async def test_create_view_registers_with_view_query(self, ctx: AppContext) -> None:
         """``CREATE VIEW`` registers ``table_type='VIEW'`` with ``view_query``."""
